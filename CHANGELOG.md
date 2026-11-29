@@ -1,7 +1,61 @@
-# SillyTavern 资源管理器 · v1.0 → v2.5.5 更新汇总
+# SillyTavern 资源管理器 · v1.0 → v2.5.6 更新汇总
 
-> 更新周期：2026-08-09 ~ 2026-11-16
+> 更新周期：2026-08-09 ~ 2026-11-29
 > 技术栈：Electron + Vue3 + Tailwind + ECharts
+
+---
+
+## 🚀 v2.5.6 · 下载测速选源 + 配置/临时文件止血（2026-11-29）
+
+> 需求来源：①「现在下载速度如同龟速」；②全项目体检发现的两处「只增不减」（DF-34 / DF-35）。
+
+### 🚀 酒馆下载：按**实测吞吐**选源 + 龟速自动换源（PK-35）
+
+- 根因（实测同一天，真实网络）：**延迟 ≠ 速度** ——
+  GitHub 直连 676ms / **2.84 MB/s**；`gh-proxy.com` 875ms（延迟更低）/ **0.13 MB/s**；`hk.gh-proxy.com` 1917ms / 0.14 MB/s。
+  旧 `pickDownloadOrder()` 按 HEAD 延迟排序 ⇒ 会把 0.13 MB/s 的镜像排到 2.84 MB/s 的直连前面。
+- 新增 `main/downloadSpeedPlan.js`（纯函数 + 10 条单测）：
+  - `rankByThroughput()`：有吞吐按吞吐降序，没测到退化为延迟排序（**零回归兜底**）；
+  - `shouldSwitchSource()`：**3 秒滑动窗口** + 自适应阈值 `max(100KB/s, 最优源实测速度 × 0.4)`；
+  - `pickNextCandidate()` / `formatBps()`。
+- `stManager.probeThroughput()`：`Range: bytes=0-1.5MB` 真读字节算 bps，**与 HEAD 并行发起**
+  （串行会白等 2.5s；实测网络阶段仍 4.0~4.1s，与改造前持平），硬超时 2.5s。
+- `downloadZip()`：每 3 秒结算窗口，低于阈值 → **保留 `.part` 片段**换下一个源（支持 Range 续传 / 否则重下）。
+- 镜像表补 `hk.gh-proxy.com`（实测唯一支持 Range 的可达镜像，续传兜底）。
+- 实测：慢镜像排第一 **77.4s → 25.7s**（9.5s 触发换源）；正常路径 36.7MB **16.6s / 2.26 MB/s**；
+  全流程一键安装（真下载+真解压+真 npm）**44.8s**，`success=true`。
+
+### 🧹 DF-34：原子写 `.tmp` 清扫漏 `chat_store` / `memory_store`
+
+- 现象：userData 积 **28 个 / 21.83 MB** 的 `chat_store.json.<pid>.<seq>.tmp`（最早 2026-09-19）。
+- 根因：启动清扫正则只列 `app_config|snapshot_config|tavern_manager_config` 三类；
+  另外两类同样走 `atomicWriteJson`，写盘被强杀/关窗竞争时的残留**永远无人回收**。
+- 修复：规则抽到新增 `main/configMaintenance.js`（5 类白名单 + **1 小时年龄守卫** + 逐项容错）。
+- 验证：真实启动 `[配置维护] 已清理 28 个原子写残留 tmp`，**28 → 0**；单测 5 条。
+
+### 🧹 DF-35：`app_config.json` 的卡片路径键只增不减
+
+- 现象：配置 **3.42 MB / 27,881 条**（`cardImportTimes` 21,303 + `cardOverlays` 6,578）；
+  按库归组 + 逐条 `fs.existsSync`：「万卡测试」库 **10,000 条 100% 已不存在**。
+- 修复：主进程新增 IPC `sys:findMissingCardKeys`（**只读自身配置、不改写**；只有 `ENOENT/ENOTDIR` 判缺失，
+  `EACCES/EBUSY` 保守保留）+ 渲染层 `pruneMissingCardKeys()`（纯函数 `js/utils/configPrune.js`）闲时剔除并走唯一落盘中枢。
+- 验证：真实启动剔除 **10,041 条**（27,881 → 17,840），配置 **3.42 → 2.68 MB**，
+  `I:\03` 压测库 17,678 条有效键**全部保留**，剩余失效键 **0**；单测 7 条。
+- 取舍：**没做 LRU 上限** —— 会把「切走但还想切回」的库当可淘汰项（有效数据），与「无损」冲突；
+  根治方向是「按库根分表」，留待后续。
+
+### 🧪 测试与门禁
+
+- 新增单测 22 条：`downloadSpeedPlan`(10) / `configPrune`(7) / `configMaintenance`(5)。
+- 全量 `npm run check`：**1594 / 1594** 用例全绿 + 4 守卫（batch-read / scope 137 文件 / dedupe / bindings 58 SFC）。
+- 真实启动冒烟无 `Vue 错误`、无 `render-process-gone`；全流程一键安装端到端 `success=true`。
+
+### 🧽 仓库卫生（不对外）
+
+- 清除 `C盘整理/`（13 文件）与 `_launch.tmp.bat`（219B 临时脚本）的**全部历史**（`git filter-repo`），
+  远端 `master` / `v2.5.0` / `v2.5.5` 均已重写并强推（GitHub API 对这两处路径返回 404）。
+- 删除 27 个遗留会话检查点引用（`refs/agents/*`，本地独有）；仓库 **320.83 MiB → 153.47 MiB**。
+- 清理 `dist*/`（5.4 GB 旧产物）、`.ruff_cache/`、`AGENTS.md.20260921.bak`、`vendor/`；项目目录 5.6 GB → 176 MB。
 
 ---
 

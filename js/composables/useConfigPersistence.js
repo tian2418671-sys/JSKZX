@@ -15,6 +15,7 @@ import { ref } from 'vue';
 import { normalizeTagFunnel, normalizeDisabledRules } from '../utils/tagFunnel.js'; // 🏷️ P1：三层开关 / 关闭清单归一化（落盘前收敛脏值）
 import { normalizeGroupProfiles, normalizeAutoGroupLastRun } from '../utils/autoGroup.js'; // 🗂️ 自动分组：分组档案 / 移动日志归一化（落盘前收敛脏值）
 import { normalizeWbGroupProfiles, normalizeAutoGroupLastRun as normalizeWbAutoGroupLastRun } from '../utils/wbAutoGroup.js'; // 🗂️ S4：世界书自动分组归一化
+import { dropMissingPaths, countCardPathKeys } from '../utils/configPrune.js'; // 🧹 F2：配置瘦身（剔除文件已不存在的卡片路径键）
 
 export function useConfigPersistence({
     // —— 唯一权威源（App.vue 顶层持有） ——
@@ -191,10 +192,37 @@ export function useConfigPersistence({
         syncConfigToDisk();
     };
 
+    // 🧹 F2（2026-11-29）：一次性配置瘦身 —— 剔除「文件已不存在」的卡片路径键。
+    //    · 失效判定在主进程（sys:findMissingCardKeys：只读本机配置、不改写、EACCES/EBUSY 保守保留）；
+    //    · 这里只改内存中的响应式对象，落盘仍走唯一中枢（防两处写盘互相覆盖）；
+    //    · 调用方：App.vue 首屏加载完成后闲时触发一次，失败静默（不影响启动）。
+    const pruneMissingCardKeys = async () => {
+        if (!window.electronAPI || typeof window.electronAPI.findMissingCardKeys !== 'function') return null;
+        let res = null;
+        try {
+            res = await window.electronAPI.findMissingCardKeys();
+        } catch (e) {
+            return { success: false, error: e && e.message };
+        }
+        if (!res || !res.success) return res || { success: false };
+        const missing = Array.isArray(res.missing) ? res.missing : [];
+        const before = countCardPathKeys({ cardImportTimes: cardImportTimes.value, cardOverlays: appConfig.value.cardOverlays });
+        const removed = dropMissingPaths(
+            { cardImportTimes: cardImportTimes.value, cardOverlays: appConfig.value.cardOverlays },
+            missing
+        );
+        if (removed.total > 0) {
+            console.log(`[配置瘦身] 剔除失效路径键 ${removed.total} 条（导入时间 ${removed.removedImport} / 覆盖层 ${removed.removedOverlay}），条目 ${before.total} → ${before.total - removed.total}`);
+            syncConfigToDiskDebounced();
+        }
+        return { success: true, checked: res.checked, truncated: !!res.truncated, before, removed };
+    };
+
     return {
         isRestoringConfig,
         syncConfigToDisk,
         syncConfigToDiskDebounced,
-        saveUiSettingsToDisk
+        saveUiSettingsToDisk,
+        pruneMissingCardKeys
     };
 }

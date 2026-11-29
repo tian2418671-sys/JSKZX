@@ -2792,6 +2792,17 @@ export default {
                             }
                         } finally {
                             isRestoringConfig.value = false;
+                            // 🧹 F2（2026-11-29）：配置瘦身 —— 首屏恢复完成后再闲时执行一次，
+                            //    剔除「文件已不存在」的卡片路径键（cardImportTimes / cardOverlays）。
+                            //    放这里的原因：必须在恢复闸门放开之后（否则删除结果不会被落盘），
+                            //    且用 setTimeout 让出首屏渲染；失败静默，绝不影响启动。
+                            setTimeout(() => {
+                                try {
+                                    if (typeof pruneMissingCardKeys === 'function') {
+                                        pruneMissingCardKeys().catch(() => { /* 配置维护失败不影响使用 */ });
+                                    }
+                                } catch (e) { /* 忽略 */ }
+                            }, 4000);
                         }
                     }
                 } else if (window.electronAPI && typeof window.electronAPI.getUiSettings === 'function') {
@@ -5586,7 +5597,7 @@ export default {
         //    App.vue 内各 watch 回调引用返回的 const（运行时执行，无 immediate 注册），闭包安全。
         // ⚠️ isRestoringConfig 已 ref 化：onMounted 恢复期赋值须用 .value。
         const {
-            isRestoringConfig, syncConfigToDisk, syncConfigToDiskDebounced, saveUiSettingsToDisk
+            isRestoringConfig, syncConfigToDisk, syncConfigToDiskDebounced, saveUiSettingsToDisk, pruneMissingCardKeys
         } = useConfigPersistence({
             appConfig,
             tagLangMode, customCategories, removedDefaultKeys, systemCommonTags,

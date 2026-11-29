@@ -12,6 +12,16 @@
 const { spawn } = require('child_process');
 const { planSpawn, pickNodeCli } = require('./spawnPlan.js'); // 🛡️ AR-84：Windows 的 .cmd/.bat 必须走 cmd.exe 包装
 const { pickDownloadOrder, pickNpmRegistry, describeDecision } = require('./networkPlan.js'); // 🌐 先测网络再选地址
+const {
+    rankByThroughput,
+    shouldSwitchSource,
+    pickNextCandidate,
+    formatBps,
+    PROBE_BYTES_LIMIT,
+    PROBE_MAX_MS,
+    PROBE_MAX_SOURCES,
+    SWITCH_WINDOW_MS,
+} = require('./downloadSpeedPlan.js'); // 🚀 按**吞吐量**选下载源（延迟 ≠ 速度，2026-11-29）
 const { classifyDirState } = require('./dirStatePlan.js'); // 🗂️ 空目录 = 待安装，不是「必须修复」
 const {
     DEFAULT_TICK_MS,
@@ -60,6 +70,7 @@ const GH_MIRRORS = [
     '',                                   // 直连
     'https://ghfast.top/',                // 常用加速
     'https://gh-proxy.com/',              // 备用
+    'https://hk.gh-proxy.com/',           // 备用 2（2026-11-29 实测：唯一支持 Range 的可达镜像，适合续传）
 ];
 const RUNTIME_DIRNAME = '_jsk-runtime';
 
@@ -816,8 +827,69 @@ function createStManager({ sendProgress, getMainWindow }) {
     };
 
     /**
+     * 🚀 吞吐量实测量（2026-11-29）—— **不是**测延迟，是真的读字节数算速度。
+     *
+     * 为什么必须测：实测直连 676ms / 2.84 MB/s vs gh-proxy 875ms / **0.13 MB/s**，
+     * 延迟只差 200ms、速度差 20 倍；旧逻辑按 HEAD 延迟排序 ⇒ 会把龟速镜像排在前面。
+     *
+     * 做法：`Range: bytes=0-<limit-1>` 只读 1.5MB / 最多 2.5 秒就掐断，
+     * 用「实收字节 ÷ 实测秒数」给出 bps；顺便记录是否支持 Range（206）供续传判断。
+     * 失败/超时返回 bps=0（排序时退化为延迟）。
+     *
+     * @returns {Promise<{ok:boolean, status:number, bps:number, bytes:number, rangeOk:boolean, ms:number}>}
+     */
+    const probeThroughput = async (url, opts = {}) => {
+        const limit = Number(opts.bytesLimit) > 0 ? Number(opts.bytesLimit) : PROBE_BYTES_LIMIT;
+        const maxMs = Number(opts.maxMs) > 0 ? Number(opts.maxMs) : PROBE_MAX_MS;
+        const signal = opts.signal || null;
+        const startedAt = Date.now();
+        const ctrl = new AbortController();
+        const abortLocal = () => { try { ctrl.abort(); } catch (e) { /* 忽略 */ } };
+        const killTimer = setTimeout(abortLocal, maxMs); // 硬超时：连 2.5 秒都连不上/读不到的源，对 36MB 下载没有意义
+        if (signal) {
+            if (signal.aborted) abortLocal();
+            else { try { signal.addEventListener('abort', abortLocal, { once: true }); } catch (e) { /* 忽略 */ } }
+        }
+        let bytes = 0;
+        let status = 0;
+        try {
+            const resp = await fetch(url, {
+                headers: {
+                    Range: `bytes=0-${limit - 1}`,
+                    'User-Agent': 'Mozilla/5.0 (SillyTavern-Manager; compatible)',
+                },
+                redirect: 'follow',
+                signal: ctrl.signal,
+            });
+            status = resp.status;
+            if (!resp.ok && status !== 206) return { ok: false, status, bps: 0, bytes: 0, rangeOk: false, ms: Date.now() - startedAt };
+            const rangeOk = status === 206;
+            const body = resp.body;
+            if (!body || typeof body[Symbol.asyncIterator] !== 'function') {
+                return { ok: true, status, bps: 0, bytes: 0, rangeOk, ms: Date.now() - startedAt };
+            }
+            const readStart = Date.now();
+            for await (const chunk of body) {
+                bytes += chunk.length;
+                const spent = Date.now() - readStart;
+                if (bytes >= limit || spent >= maxMs) break;
+            }
+            try { await body.cancel(); } catch (e) { /* 忽略 */ }
+            const sec = Math.max(0.05, (Date.now() - readStart) / 1000);
+            return { ok: true, status, bps: Math.round(bytes / sec), bytes, rangeOk, ms: Date.now() - startedAt };
+        } catch (e) {
+            return { ok: false, status, bps: 0, bytes, rangeOk: false, ms: Date.now() - startedAt, error: e && e.message };
+        } finally {
+            clearTimeout(killTimer);
+            if (signal) { try { signal.removeEventListener('abort', abortLocal); } catch (e) { /* 忽略 */ } }
+        }
+    };
+
+    /**
      * 安装/升级前的网络体检：并行探测「GitHub 直连 + 各镜像 + 两个 npm registry」，
-     * 再按实测耗时决定用哪个下载源、哪个 npm 源（决策逻辑在 `main/networkPlan.js`，可单测）。
+     * 再按**实测吞吐**（而非延迟）决定下载源顺序，按实测耗时决定 npm 源。
+     *
+     * 决策逻辑在 `main/downloadSpeedPlan.js` / `main/networkPlan.js`，两者都可单测。
      *
      * @param {string} taskId
      * @param {string} branch
@@ -841,13 +913,35 @@ function createStManager({ sendProgress, getMainWindow }) {
             { key: 'npm-mirror', label: 'npm 国内镜像', kind: 'registry', priority: 0, url: 'https://registry.npmmirror.com/-/ping', registryUrl: 'https://registry.npmmirror.com' },
         ];
         const all = [...downloadTargets, ...registryTargets];
-        emit({ type: 'stage', stage: 'net', taskId, text: '🌐 正在检测网络（选择最快的下载源 / npm 源）…' });
+        emit({ type: 'stage', stage: 'net', taskId, text: '🌐 正在检测网络（测速选源，约 4 秒）…' });
+        // 🚀 测速与 HEAD **同时**发起（串行会白白多等 2.5 秒）：
+        //    延迟低 ≠ 速度快（实测直连 2.84 MB/s vs 镜像 0.13 MB/s 而镜像延迟更低）
+        const speedPromise = Promise.all(downloadTargets.slice(0, PROBE_MAX_SOURCES).map(async (t) => {
+            const r = await probeThroughput(t.url, { signal: opts.signal });
+            return { url: t.url, bps: r.bps, rangeOk: r.rangeOk, reachable: r.ok };
+        }));
         const results = await Promise.all(all.map(async (t) => ({ ...t, ...(await probeUrl(t.url, 4000, opts.signal)) })));
+        const speeds = await speedPromise;
+        const byUrl = new Map(speeds.map((s) => [s.url, s]));
+        for (const t of results) {
+            const m = byUrl.get(t.url);
+            if (!m) continue;
+            t.bps = m.bps;
+            t.rangeOk = m.rangeOk;
+            // HEAD 被镜像拒绝（403/405）但实读成功 ⇒ 也算可达
+            if (!t.ok && m.reachable && m.bps > 0) { t.ok = true; t.viaSpeedProbe = true; }
+        }
+        const measured = speeds.filter((s) => s.bps > 0)
+            .sort((a, b) => b.bps - a.bps)
+            .map((s) => `${new URL(s.url).host} ${formatBps(s.bps)}`);
+        if (measured.length) log(`🚀 实测速度：${measured.join('｜')}`);
 
-        const order = pickDownloadOrder(results);
+        // 排序：只对「下载候选」排序（npm registry 探针不是下载地址，不能混进候选）
+        const order = rankByThroughput(results.filter((r) => r && r.kind === 'download'));
         const registry = pickNpmRegistry(results);
         const text = describeDecision(results, { order, registry });
         log(`🌐 网络检测：${text}`);
+        if (order.length && order[0].bps > 0) log(`  选用「${order[0].label}」（${formatBps(order[0].bps)}）`);
 
         const candidates = order.map((p) => p.url);
         if (!candidates.length) {
@@ -1133,6 +1227,20 @@ function createStManager({ sendProgress, getMainWindow }) {
                     const SPEED_CHECK_MS = 10000;
                     let speedChecked = !append;
                     let abandonResume = false;
+                    // 🚀 2026-11-29：本条源「龟速」时就地换源（滑动窗口 3s + 自适应阈值）
+                    let speedAbandon = false;
+                    let winStart = startedAt;
+                    let winBytes = 0;
+                    // 参考速度：后面还有更快源时，够快就换（不等到「绝对龟速」）
+                    const referenceBps = (() => {
+                        const speeds = opts.speedByUrl || {};
+                        let best = 0;
+                        for (let k = i + 1; k < ordered.length; k++) {
+                            const b = Number(speeds[ordered[k]]);
+                            if (b > best) best = b;
+                        }
+                        return best;
+                    })();
                     for await (const chunk of resp.body) {
                         if (writeErr) break;
                         if (isCancelled()) break;
@@ -1172,8 +1280,29 @@ function createStManager({ sendProgress, getMainWindow }) {
                             lastTick = now;
                             push(buildDownloadReadout({ received, total, elapsedMs: now - startedAt }));
                         }
+                        // 🚀 龟速止损：每 3 秒结算一个窗口，明显变慢就保留片段、换下一个源
+                        if (now - winStart >= SWITCH_WINDOW_MS) {
+                            const windowMs = now - winStart;
+                            const windowBytes = received - winBytes;
+                            winStart = now;
+                            winBytes = received;
+                            if (shouldSwitchSource({
+                                windowBytes,
+                                windowMs,
+                                elapsedMs: now - startedAt,
+                                referenceBps,
+                                remainingBytes: total > 0 ? Math.max(0, total - received) : 0,
+                                hasNextSource: i < ordered.length - 1,
+                            })) {
+                                const bps = windowBytes / (windowMs / 1000);
+                                const nextUrl = pickNextCandidate(ordered, url, ordered.slice(0, i));
+                                log(`  ⚠️ 当前源太慢（${formatBps(bps)}${referenceBps > 0 ? `，另有 ${formatBps(referenceBps)} 的源` : ''}），换源重试：${nextUrl || '（无其它源）'}`);
+                                speedAbandon = true;
+                                break;
+                            }
+                        }
                     }
-                    if (magicOk === false || writeErr || isCancelled() || abandonResume) {
+                    if (magicOk === false || writeErr || isCancelled() || abandonResume || speedAbandon) {
                         // 提前收手：把还没读完的响应体掐掉，别让后台继续白下载
                         try { await resp.body.cancel(); } catch (e) { /* 忽略 */ }
                     }
@@ -1187,6 +1316,13 @@ function createStManager({ sendProgress, getMainWindow }) {
                         resumeBytes = 0;
                         meta = null;
                         keepOnExit = false;
+                        continue;
+                    }
+                    if (speedAbandon) {
+                        // 🚀 龟速换源：保留已下片段（下一个源支持 Range 就接着下，不支持就重下），不清盘
+                        keepOnExit = true;
+                        resumeBytes = received;
+                        keepPart(rateOf(received, resumedFrom, startedAt));
                         continue;
                     }
                     if (isCancelled()) { keepPart(rateOf(received, resumedFrom, startedAt)); return { ok: false, bytes: 0, from: '', cancelled: true }; }
@@ -1320,7 +1456,7 @@ function createStManager({ sendProgress, getMainWindow }) {
             }
             emit({ type: 'stage', stage: 'download', taskId: task, text: '正在下载酒馆…' });
             const zipFile = path.join(runtimeDir, 'st-download.zip');
-            const dl = await downloadZip(net.candidates, zipFile, { taskId: task, signal: ctrl.signal });
+            const dl = await downloadZip(net.candidates, zipFile, { taskId: task, signal: ctrl.signal, speedByUrl: Object.fromEntries((net.order || []).map((p) => [p.url, p.bps || 0])) });
             const bail4 = bailIfCancelled(); if (bail4) return bail4;
             if (!dl.ok) {
                 if (dl.partial) {
@@ -2267,7 +2403,7 @@ function createStManager({ sendProgress, getMainWindow }) {
             // 🌐 升级同样先测网络，选最快的源
             const net = await detectNetwork(task, ST_BRANCH_STABLE, { signal: ctrl.signal });
             if (!net.ok) return { success: false, error: '❌ 网络不可用：GitHub 直连与所有加速镜像都连不上，请检查网络后重试' };
-            const dl = await downloadZip(net.candidates, zipFile, { taskId: task, signal: ctrl.signal });
+            const dl = await downloadZip(net.candidates, zipFile, { taskId: task, signal: ctrl.signal, speedByUrl: Object.fromEntries((net.order || []).map((p) => [p.url, p.bps || 0])) });
             if (!dl.ok) {
                 if (dl.cancelled || cancelledTasks.has(task)) return { success: false, cancelled: true, error: '已取消升级' };
                 if (dl.partial) {
@@ -2618,7 +2754,7 @@ function createStManager({ sendProgress, getMainWindow }) {
         inventory,
         listUninstallEntries,
         uninstall,
-        _internal: { buildZipCandidates, formatBytes, downloadZip },
+        _internal: { buildZipCandidates, formatBytes, downloadZip, detectNetwork, probeThroughput },
     };
 }
 

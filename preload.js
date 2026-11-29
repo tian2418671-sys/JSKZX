@@ -47,6 +47,8 @@ contextBridge.exposeInMainWorld('electronAPI', {
     loadAppConfig: () => ipcRenderer.invoke('sys:loadConfig'),
     // 🛡️ 统一持久化中枢：原子写入 app_config.json（全量替换，必须传完整配置对象）
     saveAppConfig: (configData) => ipcRenderer.invoke('sys:saveConfig', configData),
+    // 🧹 F2：找出配置中「文件已不存在」的卡片路径键（只读自身配置，不改写；删除由渲染层统一落盘）
+    findMissingCardKeys: () => ipcRenderer.invoke('sys:findMissingCardKeys'),
     // 读取图片二进制数据（用于解析内置 JSON）
     readBuffer: (filePath) => ipcRenderer.invoke('file:readBuffer', filePath),
     // 读取文本（用于 JSON 卡片）

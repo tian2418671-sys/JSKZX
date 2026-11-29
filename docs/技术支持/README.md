@@ -116,6 +116,15 @@
 | `_probe-pk26-release.mjs` | **PK-26 后续**「用后释放」专项门禁（**7/7**）：断言同名查重过程中确实逐本载入正文（**峰值 > 查重前**）、且终值**回落到查重前水平**（未累积）、未把全部书留在内存、词条数为真实值、堆未失控。⚠️ **判据必须看「峰值 → 终值」的回落**，不能写「终值必须为 0」—— 扫描器会按内联预算主动载入少量书（PK-20 既有设计），那样会恒失败。用法：`node scripts/probes/_probe-pk26-release.mjs "<目录>"` |
 | `_probe-l1-size.mjs` | **PK-27 架构方案**：**L1 摘要体积实测**（离线，不起应用）—— 去重触发词数/长度分布、**原字符串方案 vs `Uint32Array` hash 方案的真实体积**（含 JS 字符串头部与数组槽开销）、体积系数（parse 后字符/磁盘字节）、非 BMP（emoji）占比、hash 计算耗时、全库外推。**改 L1 设计前必跑**（实测推翻了原估算 16~32 倍）。用法：`node scripts/probes/_probe-l1-size.mjs "<目录>" [采样本数]`（`TOTAL_BOOKS` 可调外推基数） |
 
+### v2.5.x 库界面 / 重型卡 / 酒馆启停验收（2026-11-15 产出，2026-11-29 登记并清掉 2 个纯探索脚本）
+
+| 脚本 | 用途 |
+|---|---|
+| `_probe-preset-ctx.mjs` | **预设库右键菜单**端到端：切到「预设」模式 → CDP 真实右键 → 断言只弹 1 个菜单、头部标题含预设名、菜单项齐全、点外部可关。用法：`$env:CDP_PORT=9222; node scripts/probes/_probe-preset-ctx.mjs` |
+| `_probe-refresh-buttons.mjs` | **三个库的「🔄 刷新」按钮存在性**端到端（角色卡 / 世界书 / 预设依次切换后断言按钮在 DOM 且可点）。用法：`$env:CDP_PORT=9223; node scripts/probes/_probe-refresh-buttons.mjs` |
+| `_probe-fc-heavy.mjs` | **重型卡承载安全策略复刻验证**：在与 `main/heavyCards/manager.js` 完全一致的策略下（`setWindowOpenHandler` 全 deny、外链交系统浏览器、OAuth 回调放行）验证第三方站点能否正常「加载 → 点登录 → 回调」。**改了重型卡安全策略后必跑**。用法：`node scripts/probes/_probe-fc-heavy.mjs` |
+| `_probe-st-console.cjs` | **酒馆「终端窗口启动」链路**（4 项）：`findStartScript` 认出自带 `Start.bat` → `startServerConsole` 真的起独立控制台 → 端口探测就绪 → `killServerByPort` 按端口结束且校验 `server.js` 身份。⚠️ 用**假酒馆目录**，不碰真实酒馆。用法：`node scripts/probes/_probe-st-console.cjs "<假目录>"` |
+
 ### 卡片正文口径专项（PK-31 / PK-32）
 
 | 脚本 | 用途 |

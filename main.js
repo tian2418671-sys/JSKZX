@@ -21,8 +21,14 @@ const { createMemoryStore } = require('./main/memoryStore.js'); // 🧠 长期�
 // 📇 DF-22：角色卡**文件格式能力表**（唯一权威定义）—— 扫描白名单 / 导入 accept / 保存支持
 //    都从它派生，根除「同一件事三处各写一份」导致的口径漂移。
 const { isScannable, isSavable, isImageExt, IMPORT_ACCEPT, SCANNABLE_EXTS } = require('./main/cardFormats.js');
-// 🔗 插件「链接安装」URL 解析（纯函数，可与渲染层 / 单测共用同一份规则）
+// 🧩 插件「链接安装」URL 解析（纯函数，可与渲染层 / 单测共用同一份规则）
 const { parseInstallUrl, gitHubZipUrl, pickPluginRoot } = require('./js/utils/pluginInstallUrl.js');
+// 🧹 配置维护（tmp 清扫 + 失效路径键检测）—— F1 / F2，2026-11-29
+const {
+  removeStaleConfigTmp,
+  collectCardPathKeys,
+  findMissingPaths
+} = require('./main/configMaintenance.js');
 
 // 🎬 重型卡（独立前端角色卡）：WebContentsView 宿主管理器
 //    规格见 docs/规格与计划/功能规格/独立前端角色卡-承载方案-v3.md
@@ -658,21 +664,17 @@ async function atomicWriteJson(filePath, data) {
   }
 }
 // 🔧 启动时清扫配置原子写的历史 .tmp 残留（写盘中途崩溃/被杀遗留的孤儿文件）
+// 🧹 F1（2026-11-29）：规则与实现在 main/configMaintenance.js —— 旧版正则只覆盖 3 类配置，
+//    漏了 chat_store / memory_store，导致 userData 积了 28 个 / 21.83 MB 的 chat_store tmp。
+//    现按「文件名在白名单内 + mtime 超过 1 小时」清扫（避开第二个实例正在写的文件）。
 function cleanupStaleConfigTmp() {
-  try {
-    const userData = app.getPath('userData');
-    const files = fs.readdirSync(userData);
-    for (const name of files) {
-      // 仅清理本应用配置的原子写 tmp：app_config.json.*.tmp / snapshot_config.json.*.tmp / tavern_manager_config.json.*.tmp
-      if (/^(app_config|snapshot_config|tavern_manager_config)\.json\.\d+\.\d+\.tmp$/.test(name)) {
-        const full = path.join(userData, name);
-        try {
-          // 只删未被占用的（应用启动早期无人写，基本都能删）
-          fs.unlinkSync(full);
-        } catch (e) { /* 被占用则跳过，下次启动再清 */ }
+  removeStaleConfigTmp(app.getPath('userData'))
+    .then((r) => {
+      if (r && r.removed && r.removed.length) {
+        console.log(`[配置维护] 已清理 ${r.removed.length} 个原子写残留 tmp`, r.removed.slice(0, 5));
       }
-    }
-  } catch (e) { /* 清理失败静默忽略，不影响启动 */ }
+    })
+    .catch(() => { /* 清理失败静默忽略，不影响启动 */ });
 }
 cleanupStaleConfigTmp();
 
@@ -2298,6 +2300,24 @@ app.whenReady().then(() => {
       return { success: true };
     } catch (e) {
       console.error('写入全局物理配置失败:', e);
+      return { success: false, error: e.message };
+    }
+  });
+
+  // 🧹 F2（2026-11-29）：找出配置里「文件已不存在」的卡片路径键，供渲染层做一次性瘦身。
+  // 设计取舍：
+  //   · **不接收渲染层传路径**（只读本机 app_config.json 自己的键）⇒ 不扩大路径攻击面；
+  //   · **不改写配置**（只回报清单）⇒ 避免与渲染层全量落盘竞争，真正删除由渲染层做完再统一落盘；
+  //   · EACCES / EBUSY 等一律**保守保留**（见 main/configMaintenance.js 注释）。
+  ipcMain.handle('sys:findMissingCardKeys', async () => {
+    try {
+      if (!fs.existsSync(APP_CONFIG_PATH)) return { success: true, missing: [], checked: 0, truncated: false };
+      const raw = fs.readFileSync(APP_CONFIG_PATH, 'utf-8');
+      const config = JSON.parse(raw);
+      const keys = collectCardPathKeys(config);
+      const r = await findMissingPaths(keys);
+      return { success: true, missing: r.missing, checked: r.checked, truncated: r.truncated };
+    } catch (e) {
       return { success: false, error: e.message };
     }
   });

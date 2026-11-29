@@ -944,3 +944,39 @@
   3. 批量清理失败面板新增 **🧹 移除失效条目** 按钮（只处理「文件不存在」这一类）。
 - **验证**：隔离目录里模拟三类失败（不存在 / EBUSY / 正常），确认提示逐项可读、失效条目可一键清理、磁盘零误删。
 - **来源**：2026-11-15 用户反馈截图（清理失败：未知错误）
+
+### DF-34 ｜ 🟡 原子写 `.tmp` 清扫漏掉 `chat_store` / `memory_store` ⇒ 磁盘缓慢泄漏
+- **现象**：`%APPDATA%\sillytavern-card-manager` 下积 **28 个** `chat_store.json.<pid>.<seq>.tmp`，合计 **21.83 MB**
+  （最早 2026-09-19，最新 2026-11-16）；而 `app_config / snapshot_config / tavern_manager_config` 的 tmp **一个都没有**。
+- **根因**：四类文件都走同一个 `atomicWriteJson`（tmp 名 `<file>.<pid>.<seq>.tmp`），写失败时 `catch` 会清本次 tmp，
+  但**进程被强杀 / 关窗时 `beforeunload` 冲刷与 `app.quit()` 竞争**时根本来不及执行；
+  兜底的启动清扫 `cleanupStaleConfigTmp()` 用的正则只列了 `app_config|snapshot_config|tavern_manager_config` 三个名字
+  ⇒ `chat_store` / `memory_store` 的残留**永远无人回收**。正常启动→正常关闭不产生残留（本轮实测两次均无新增），
+  28 个不同 PID 对应 28 次「写盘中被打断」。
+- **修复**：规则与实现抽到 `main/configMaintenance.js`：
+  `isConfigTmpName()` 白名单补齐 `chat_store` / `memory_store`；
+  `isStaleConfigTmp()` 加 **1 小时年龄守卫**（避免误删第二个实例正在写的 tmp）；`removeStaleConfigTmp()` 逐项容错。
+- **验证**：`test/configMaintenance.test.mjs`（白名单正反例 / 年龄守卫 / 临时目录真实删留对照 / 目录不存在不抛错）；
+  真实启动后该目录残留 tmp 由 28 → 0。
+- **来源**：2026-11-29 全项目体检（F1）
+
+### DF-35 ｜ 🟡 `app_config.json` 的卡片路径键只增不减（3.42 MB / 27,881 条）
+- **现象**：`app_config.json` 达 **3,586,102 字节**，其中 `cardImportTimes` **21,303 条 / 1.15 MB**、
+  `cardOverlays` **6,578 条 / 0.69 MB**。按库归组 + 逐条 `fs.existsSync` 实测：
+  `I:\03\角色色卡`（压测库）11,186 + 6,492 条**文件都在**；
+  `E:\AI\酒馆工具\万卡测试`（测试库已删）**10,000 条 100% 不存在**；当前日常库仅 117 + 86 条。
+- **根因**：两张表以**卡片绝对路径**为键，只在导入时写入（`useCardCrud` 首次遇到该路径），
+  除改名/移动时的键迁移外**从不清理**；用户切库即叠加。
+  成本实测（本机）：`JSON.parse` 17.5ms、`JSON.stringify` 11.3ms、3.42MB 原子写 2.5~3.8ms；
+  且每次被 watch 的配置变动（导入一张卡）都会全量重建 payload 落盘。
+- **修复**：
+  1. 主进程新增 `sys:findMissingCardKeys`（`main/configMaintenance.js` 的 `collectCardPathKeys` + `findMissingPaths`）：
+     **只读本机 app_config.json 自己的键**（不接收渲染层路径，不扩大攻击面）、**不改写配置**（避免与全量落盘竞争）；
+     只有 `ENOENT/ENOTDIR` 判缺失，`EACCES/EBUSY/EPERM` **保守保留**（宁可多留，不误删）。
+  2. 渲染层 `useConfigPersistence.pruneMissingCardKeys()`：拿到清单后用 `js/utils/configPrune.js` 的 `dropMissingPaths`
+     原地剔除两张表的键，再走**唯一落盘中枢**（`syncConfigToDiskDebounced`）；
+     App.vue 在配置恢复闸门放开后 `setTimeout 4s` 闲时执行一次，失败静默。
+- **验证**：`test/configMaintenance.test.mjs`（ENOENT/ENOTDIR 判缺失、EBUSY/EACCES 保留、上限截断）+
+  `test/configPrune.test.mjs`（两表同时剔除并计数、空清单不误删、原型链同名键、表名与主进程口径一致）；
+  真实启动冒烟观察日志「[配置瘦身] 剔除失效路径键 …」与配置文件体积回落。
+- **来源**：2026-11-29 全项目体检（F2）
